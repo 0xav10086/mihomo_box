@@ -147,7 +147,8 @@ fi
 
 chmod 755 "$MODPATH/scripts/mihomo.sh" 2>/dev/null
 chmod 755 "$MODPATH/webroot/ui/cgi-bin/exec.sh" 2>/dev/null
-chmod 644 "$WORKDIR/config.yaml" "$WORKDIR/module-settings.conf" 2>/dev/null
+chmod 600 "$WORKDIR/config.yaml" 2>/dev/null
+chmod 644 "$WORKDIR/module-settings.conf" 2>/dev/null
 
 # FlowCollect Sidecar 客户端二进制安装（按架构选择，原子替换避免热更新 ETXTBSY）
 _fc_arch=""

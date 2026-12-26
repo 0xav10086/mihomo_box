@@ -2877,14 +2877,12 @@ fc_pid_is_ours() {
   if command -v readlink >/dev/null 2>&1; then
     _fcp_exe=$(readlink "$_fcp_p/exe" 2>/dev/null)
     case "$_fcp_exe" in
-      "$FC_BIN") return 0 ;;
+      "$FC_BIN"|"$FC_BIN (deleted)") return 0 ;;
     esac
   fi
-  _fcp_cmd=""
-  IFS= read -r _fcp_cmd 2>/dev/null < "$_fcp_p/cmdline" || return 1
-  case "$_fcp_cmd" in
-    *"$FC_BIN"*) return 0 ;;
-  esac
+  if grep -qa "$FC_BIN" "$_fcp_p/cmdline" 2>/dev/null; then
+    return 0
+  fi
   return 1
 }
 
