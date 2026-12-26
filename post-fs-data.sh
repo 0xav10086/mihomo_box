@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # 早期启动阶段：确保运行目录存在
+MODDIR=${0%/*}
 WORKDIR=/data/adb/mihomo_box
 if [ -d "$WORKDIR" ]; then
   mkdir -p "$WORKDIR/run" 2>/dev/null
@@ -8,6 +9,9 @@ if [ -d "$WORKDIR" ]; then
   # 清除上一会话残留，再移除 core.pid，防止 service.sh 看见旧进程而误判「已运行」。
   if [ -f "$WORKDIR/scripts/mihomo.sh" ]; then
     sh "$WORKDIR/scripts/mihomo.sh" core-sweep-stale >/dev/null 2>&1
+  fi
+  if [ -f "$MODDIR/scripts/mihomo.sh" ]; then
+    sh "$MODDIR/scripts/mihomo.sh" fc-stop >/dev/null 2>&1
   fi
 
   # ⚠ 重启后上一次会话的「已装规则」状态全部失效：内核的 iptables / ip rule /
@@ -49,7 +53,8 @@ if [ -d "$WORKDIR" ]; then
   # 误判「无变迁」，WiFi → 停止服务 永远不执行。netmatch_tick 内另有 boot_id
   # 兜底（旧格式文件/非 Android 平台也能自愈），这里清掉属于双保险。
   rm -f "$WORKDIR/run/httpd.pid" "$WORKDIR/run/switch.pid" \
-        "$WORKDIR/run/core.pid" "$WORKDIR/run/starting" \
+        "$WORKDIR/run/core.pid" "$WORKDIR/run/flow_collect.pid" \
+        "$WORKDIR/run/starting" \
         "$WORKDIR/run/live/lived.pid" "$WORKDIR/run/cpu.sample" \
         "$WORKDIR/run/dl.pid" "$WORKDIR/run/dl.fetch.pid" \
         "$WORKDIR/run/geo.pid" "$WORKDIR/run/geo.fetch.pid" \

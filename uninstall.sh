@@ -38,6 +38,23 @@ if [ -f "$APN4_STATE" ]; then
   fi
 fi
 
+# 停止仍在运行的 FlowCollect Sidecar 客户端
+FC_PIDFILE=$WORKDIR/run/flow_collect.pid
+if [ -f "$FC_PIDFILE" ]; then
+  _fc_pid=""
+  IFS= read -r _fc_pid 2>/dev/null < "$FC_PIDFILE"
+  case "$_fc_pid" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ -r "/proc/$_fc_pid/cmdline" ] && grep -qa "flow_collect_client" "/proc/$_fc_pid/cmdline" 2>/dev/null; then
+        kill "$_fc_pid" 2>/dev/null
+        LOG "已停止 FlowCollect 客户端 (pid=$_fc_pid)"
+      fi
+      ;;
+  esac
+  rm -f "$FC_PIDFILE" 2>/dev/null
+fi
+
 # 删除数据目录。路径写死并先校验，避免变量异常时误删其他目录。
 if [ "$WORKDIR" = /data/adb/mihomo_box ] && [ -d "$WORKDIR" ]; then
   LOG "删除数据目录 $WORKDIR"

@@ -211,6 +211,19 @@ jobs:
             printf '%s\n' "$notes"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ---- 下载 FlowCollect Sidecar 客户端（Android ARM64）----------------
+      - name: 下载 FlowCollect Sidecar 客户端
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          curl -fsSL \
+            "https://github.com/0xav10086/FlowCollect/releases/latest/download/flow_collect_client_android_arm64" \
+            -o bin/flow_collect_client_arm64
+          chmod +x bin/flow_collect_client_arm64
+          ls -lh bin/flow_collect_client_arm64
+          file bin/flow_collect_client_arm64 || true
+
       # ---- 构建 -----------------------------------------------------------
       # SKIP_TESTS 不设：仓库里存在 tests/ 时 build.sh 会自动跑回归；
       # 不存在时它会明确打印「未执行回归测试」，不会假装成功。
@@ -254,6 +267,7 @@ jobs:
           for f in module.prop customize.sh service.sh post-fs-data.sh uninstall.sh \
                    scripts/mihomo.sh data/config.yaml webroot/index.html \
                    webroot/ui/index.html webroot/ui/cgi-bin/exec.sh \
+                   bin/flow_collect_client_arm64 \
                    META-INF/com/google/android/update-binary; do
             echo "$LIST" | grep -qx "$f" || { echo "::error::模块包缺少 $f"; exit 1; }
           done

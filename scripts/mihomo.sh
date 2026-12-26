@@ -20,6 +20,10 @@ CONFIG=$WORKDIR/config.yaml
 SETTINGS=$WORKDIR/module-settings.conf
 PIDFILE=$RUNDIR/core.pid
 LOGFILE=$RUNDIR/core.log
+BINDIR=$WORKDIR/bin
+FC_BIN=$BINDIR/flow_collect_client
+FC_PIDFILE=$RUNDIR/flow_collect.pid
+FC_LOGFILE=$RUNDIR/flow_collect.log
 SAVE_FALLBACK_LOG=$RUNDIR/save-fallback.log   # 前端保存走全量重排时的诊断，由 WebUI 服务生命周期管理
 TESTED=$RUNDIR/tested.fp     # 上次校验通过的配置指纹
 VERIFY_PENDING=$RUNDIR/verify.pending   # 正在跑的配置校验：「<指纹> <pid>」；并发调用据此合并
@@ -2859,6 +2863,119 @@ core_sweep_stale() {
   return 0
 }
 
+# ---------------- FlowCollect Sidecar 生命周期 ----------------
+# 旁路流量审计客户端：随 Mihomo 核心启动/停止，以 root:net_admin (0:3005)
+# 身份运行（复用 TProxy GID 旁路规则），失败绝不阻断代理核心。
+fc_pid_is_ours() {
+  _fcp_pid=$1
+  case "$_fcp_pid" in ''|*[!0-9]*) return 1 ;; esac
+  _fcp_p="/proc/$_fcp_pid"
+  [ -r "$_fcp_p/comm" ] || return 1
+  _fcp_comm=""
+  IFS= read -r _fcp_comm 2>/dev/null < "$_fcp_p/comm" || return 1
+  case "$_fcp_comm" in flow_collect*|busybox|setsid|nohup) ;; *) return 1 ;; esac
+  if command -v readlink >/dev/null 2>&1; then
+    _fcp_exe=$(readlink "$_fcp_p/exe" 2>/dev/null)
+    case "$_fcp_exe" in
+      "$FC_BIN") return 0 ;;
+    esac
+  fi
+  _fcp_cmd=""
+  IFS= read -r _fcp_cmd 2>/dev/null < "$_fcp_p/cmdline" || return 1
+  case "$_fcp_cmd" in
+    *"$FC_BIN"*) return 0 ;;
+  esac
+  return 1
+}
+
+fc_running() {
+  [ -f "$FC_PIDFILE" ] || return 1
+  _fcr_pid=""
+  IFS= read -r _fcr_pid 2>/dev/null < "$FC_PIDFILE" || return 1
+  case "$_fcr_pid" in ''|*[!0-9]*) return 1 ;; esac
+  fc_pid_is_ours "$_fcr_pid" && pid_is_live "$_fcr_pid"
+}
+
+fc_sweep_stale() {
+  _fcs_pids=""
+  for _fcs_p in /proc/[0-9]*; do
+    _fcs_n=${_fcs_p#/proc/}
+    [ "$_fcs_n" = "$$" ] && continue
+    fc_pid_is_ours "$_fcs_n" || continue
+    pid_is_live "$_fcs_n" || continue
+    _fcs_pids="$_fcs_pids $_fcs_n"
+  done
+  _fcs_pids=${_fcs_pids# }
+  [ -n "$_fcs_pids" ] || return 0
+  for _fcs_pid in $_fcs_pids; do
+    fc_pid_is_ours "$_fcs_pid" && kill "$_fcs_pid" 2>/dev/null
+  done
+  _fcs_t=0
+  while [ "$_fcs_t" -lt 10 ]; do
+    _fcs_alive=0
+    for _fcs_pid in $_fcs_pids; do
+      fc_pid_is_ours "$_fcs_pid" && pid_is_live "$_fcs_pid" && _fcs_alive=1
+    done
+    [ "$_fcs_alive" = "0" ] && break
+    nap 0.05; _fcs_t=$((_fcs_t + 1))
+  done
+  for _fcs_pid in $_fcs_pids; do
+    fc_pid_is_ours "$_fcs_pid" && pid_is_live "$_fcs_pid" && kill -9 "$_fcs_pid" 2>/dev/null
+  done
+  return 0
+}
+
+fc_stop() {
+  if [ -f "$FC_PIDFILE" ]; then
+    _fcst_pid=""
+    IFS= read -r _fcst_pid 2>/dev/null < "$FC_PIDFILE"
+    case "$_fcst_pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        if fc_pid_is_ours "$_fcst_pid"; then
+          kill "$_fcst_pid" 2>/dev/null
+          _fcst_t=0
+          while [ "$_fcst_t" -lt 10 ] && pid_is_live "$_fcst_pid"; do
+            nap 0.05; _fcst_t=$((_fcst_t + 1))
+          done
+          if pid_is_live "$_fcst_pid" && fc_pid_is_ours "$_fcst_pid"; then
+            kill -9 "$_fcst_pid" 2>/dev/null
+          fi
+        fi
+        ;;
+    esac
+    rm -f "$FC_PIDFILE" 2>/dev/null
+  fi
+  fc_sweep_stale >/dev/null 2>&1
+  return 0
+}
+
+fc_start() {
+  if [ ! -x "$FC_BIN" ]; then
+    printf '%s WARN: FlowCollect binary not found: %s\n' "$(date '+%m-%d %H:%M:%S' 2>/dev/null)" "$FC_BIN" >> "$FC_LOGFILE" 2>/dev/null
+    return 0
+  fi
+  if [ ! -f "$CONFIG" ]; then
+    printf '%s WARN: FlowCollect config not found: %s\n' "$(date '+%m-%d %H:%M:%S' 2>/dev/null)" "$CONFIG" >> "$FC_LOGFILE" 2>/dev/null
+    return 0
+  fi
+  fc_stop
+  reset_log "$FC_LOGFILE"
+  _fc_pre=""
+  if have_busybox && applet_has "$BUSYBOX" setuidgid; then
+    _fc_pre="$BUSYBOX setuidgid ${TP_CORE_UG:-0:3005}"
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    setsid $_fc_pre "$FC_BIN" -c "$CONFIG" </dev/null >> "$FC_LOGFILE" 2>&1 &
+  else
+    nohup $_fc_pre "$FC_BIN" -c "$CONFIG" </dev/null >> "$FC_LOGFILE" 2>&1 &
+  fi
+  _fc_pid=$!
+  echo "$_fc_pid" > "$FC_PIDFILE"
+  detach_pid "$_fc_pid" 2>/dev/null || true
+  return 0
+}
+
 _start_core_body() {
   core=$(core_path)
   if [ ! -x "$core" ]; then
@@ -3010,6 +3127,7 @@ _start_core_body() {
     echo "OK: mihomo 已启动 (pid $pid) [$CLV]"
     live_invalidate 2>/dev/null
     detach_pid "$pid"
+    fc_start
     # CPU 基线预置（见 _cpu_baseline_seed）：随后 start-json 带回的状态 / UI 首次读数
     # 直接算出占用率，界面不再停在「CPU …」等一拍心跳
     _cpu_baseline_seed "$pid" 2>/dev/null
@@ -3096,6 +3214,7 @@ _stop_core_body() {
   # 用户主动停止（非重启）：通知开机自启保障别再把内核拉起来
   [ "$_st_keep" = "keep" ] || : > "$RUNDIR/boot.cancel" 2>/dev/null
   rm -f "$RUNDIR/starting" 2>/dev/null
+  fc_stop
   if running; then
     pid=$(pid_of)
     if core_pid_is_module_proc "$pid"; then
@@ -12007,6 +12126,37 @@ case "$cmd" in
   switch-stop)  switch_stop ;;
   switch-status) if switch_running; then echo "running $(cat "$SWITCH_PID")"; else echo "stopped"; fi ;;
   _switch-loop) _switch_loop ;;
+  fc-start)
+    fc_start
+    _fcs_w=0
+    while [ "$_fcs_w" -lt 10 ] && ! fc_running; do
+      nap 0.05; _fcs_w=$((_fcs_w + 1))
+    done
+    if fc_running; then
+      echo "OK: FlowCollect 已启动 (pid $(cat "$FC_PIDFILE" 2>/dev/null))"
+    else
+      echo "WARN: FlowCollect 未启动（检查 $FC_BIN 与 $FC_LOGFILE）"
+    fi
+    ;;
+  fc-stop)
+    fc_stop
+    echo "OK: FlowCollect 已停止"
+    ;;
+  fc-sync)
+    if running; then fc_start; else fc_stop; fi
+    ;;
+  fc-status)
+    if fc_running; then
+      echo "running $(cat "$FC_PIDFILE" 2>/dev/null)"
+    else
+      echo "stopped"
+    fi
+    ;;
+  fc-logs)
+    _fl_n=${1:-100}
+    case "$_fl_n" in ''|*[!0-9]*) _fl_n=100 ;; esac
+    tail -n "$_fl_n" "$FC_LOGFILE" 2>/dev/null
+    ;;
   # TUN 热点共享：手动对账 / 清残 / 查看状态（正常情况下由启停/热重载/监听循环自动维护）
   tun-hotspot-sync)   tun_hotspot_sync && echo "OK: 已对账 $(tunhs_status_short)" ;;
   tun-hotspot-clean)  tun_hotspot_orphan_clean; echo "OK: 已清残" ;;

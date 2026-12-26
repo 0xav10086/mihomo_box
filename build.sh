@@ -33,8 +33,9 @@ set -e
 cd "$(dirname "$0")"
 
 # —— GitHub 仓库配置（换仓库/分支只改这两行：updateJson 与 update.json 链接自动跟随）——
-GITHUB_REPO="jieluojun/mihomo_box"
+GITHUB_REPO="0xav10086/mihomo_box"
 GITHUB_BRANCH="main"
+FLOW_COLLECT_REPO="${FLOW_COLLECT_REPO:-0xav10086/FlowCollect}"
 CHANGELOG_TEXT="${1:-}"
 
 # —— 时间版本号（固定用北京时间，避免设备时区不同导致版本忽大忽小）——
@@ -254,6 +255,32 @@ rm -f "$OUT"
 # 注意：-x 的裸文件名只匹配根目录，webroot/tools/app-info/README.md 这类
 # 模块内文档不会被误伤。
 rm -rf core run 2>/dev/null
+# —— 准备 FlowCollect Sidecar 客户端二进制（bin/flow_collect_client_*）——
+if [ "${SKIP_FLOW_COLLECT:-0}" != "1" ]; then
+  mkdir -p bin
+  if [ -n "${FLOW_COLLECT_BIN_ARM64:-}" ] && [ -r "$FLOW_COLLECT_BIN_ARM64" ]; then
+    cp -f "$FLOW_COLLECT_BIN_ARM64" bin/flow_collect_client_arm64
+    echo "FlowCollect(arm64): 使用指定文件 $FLOW_COLLECT_BIN_ARM64"
+  elif [ -f bin/flow_collect_client_arm64 ]; then
+    echo "FlowCollect(arm64): 沿用现有 bin/flow_collect_client_arm64"
+  elif [ -r ../FlowCollect/client/bin/flow_collect_client_android_arm64 ]; then
+    cp -f ../FlowCollect/client/bin/flow_collect_client_android_arm64 bin/flow_collect_client_arm64
+    echo "FlowCollect(arm64): 使用本地 ../FlowCollect/client/bin/flow_collect_client_android_arm64"
+  else
+    _fc_url="https://github.com/$FLOW_COLLECT_REPO/releases/latest/download/flow_collect_client_android_arm64"
+    echo "FlowCollect(arm64): 从 Release 下载 $_fc_url"
+    curl -fsSL "$_fc_url" -o bin/flow_collect_client_arm64 || {
+      rm -f bin/flow_collect_client_arm64
+      echo "  ✗ 下载 flow_collect_client_android_arm64 失败（可用 FLOW_COLLECT_BIN_ARM64 或 SKIP_FLOW_COLLECT=1 覆盖）"
+      exit 1
+    }
+  fi
+  if [ -n "${FLOW_COLLECT_BIN_AMD64:-}" ] && [ -r "$FLOW_COLLECT_BIN_AMD64" ]; then
+    cp -f "$FLOW_COLLECT_BIN_AMD64" bin/flow_collect_client_amd64
+    echo "FlowCollect(amd64): 使用指定文件 $FLOW_COLLECT_BIN_AMD64"
+  fi
+  chmod 755 bin/flow_collect_client_* 2>/dev/null || true
+fi
 zip -r -q "$OUT" . \
   -x '*.zip' 'node_modules/*' '*/node_modules/*' '.git/*' '*/.git/*' \
      '.github/*' '*/__pycache__/*' '*.pyc' \

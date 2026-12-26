@@ -7,6 +7,7 @@
 # run/ 与 core/（模块运行时目录），本地打包会临时出现，不要提交
 /run/
 /core/
+bin/flow_collect_client*
 
 # 回归测试依赖（tests/ 目录若存在）
 node_modules/

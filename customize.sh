@@ -115,7 +115,7 @@ fi
 
 ui_print "- 创建工作目录 $WORKDIR"
 
-mkdir -p "$WORKDIR/core" "$WORKDIR/run" "$WORKDIR/backup" "$WORKDIR/proxies" "$WORKDIR/rules"
+mkdir -p "$WORKDIR/core" "$WORKDIR/bin" "$WORKDIR/run" "$WORKDIR/backup" "$WORKDIR/proxies" "$WORKDIR/rules"
 
 # 首次安装写入默认配置（升级保留用户配置）
 if [ ! -f "$WORKDIR/config.yaml" ]; then
@@ -148,6 +148,35 @@ fi
 chmod 755 "$MODPATH/scripts/mihomo.sh" 2>/dev/null
 chmod 755 "$MODPATH/webroot/ui/cgi-bin/exec.sh" 2>/dev/null
 chmod 644 "$WORKDIR/config.yaml" "$WORKDIR/module-settings.conf" 2>/dev/null
+
+# FlowCollect Sidecar 客户端二进制安装（按架构选择，原子替换避免热更新 ETXTBSY）
+_fc_arch=""
+case "$ARCH" in
+  arm64-v8a) _fc_arch="arm64" ;;
+  x86_64)    _fc_arch="amd64" ;;
+esac
+_fc_src=""
+if [ -n "$_fc_arch" ] && [ -f "$MODPATH/bin/flow_collect_client_$_fc_arch" ]; then
+  _fc_src="$MODPATH/bin/flow_collect_client_$_fc_arch"
+elif [ -f "$MODPATH/bin/flow_collect_client" ]; then
+  _fc_src="$MODPATH/bin/flow_collect_client"
+fi
+if [ -n "$_fc_src" ]; then
+  if cp -f "$_fc_src" "$WORKDIR/bin/flow_collect_client.tmp" &&
+     mv -f "$WORKDIR/bin/flow_collect_client.tmp" "$WORKDIR/bin/flow_collect_client"; then
+    if command -v set_perm >/dev/null 2>&1; then
+      set_perm "$WORKDIR/bin/flow_collect_client" 0 3005 0755
+    else
+      chown 0:3005 "$WORKDIR/bin/flow_collect_client" 2>/dev/null || true
+      chmod 0755 "$WORKDIR/bin/flow_collect_client" 2>/dev/null || true
+    fi
+    ui_print "- [FlowCollect] 已安装 Sidecar 客户端 → $WORKDIR/bin/flow_collect_client"
+  else
+    rm -f "$WORKDIR/bin/flow_collect_client.tmp" 2>/dev/null
+    ui_print "- [FlowCollect] ⚠ 安装 Sidecar 客户端失败"
+  fi
+fi
+rm -rf "$MODPATH/bin" 2>/dev/null
 
 # 清理模块描述状态缓存（热更新必需，非残留清理）：
 # 本次刷入的 module.prop 是干净的（无 [状态] 前缀），描述正文也可能随版本更新；
@@ -412,6 +441,7 @@ if [ "$_act" = "update" ] && [ -f "$_TARGET_SH" ]; then
       done
       ;;
   esac
+  sh "$_TARGET_SH" fc-sync >/dev/null 2>&1
 fi
 
 if [ "$_act" = "update" ]; then
