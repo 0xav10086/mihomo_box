@@ -3449,3 +3449,73 @@ html[data-custom-bg] .code-wrap.src-editor > .src-mirror {
 html[data-custom-bg] .code-wrap.src-editor.src-finding > .code-area:not(.src-mirror) {
   background: transparent;
 }
+
+/* ---- FlowCollect 集成页与主页极简状态胶囊 ---- */
+.bd.fc-hero-bd {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  border: 1px solid var(--line, rgba(127, 127, 127, 0.25));
+  background: var(--fill, rgba(127, 127, 127, 0.1));
+  color: inherit;
+  font: inherit;
+}
+.fc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.fc-dot.on { background: #10b981; }
+.fc-dot.off { background: #9ca3af; }
+.fc-entry-card { cursor: pointer; }
+.fc-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.fc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+.fc-label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.fc-input-wrap {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.fc-input-wrap input {
+  flex: 1;
+  min-width: 0;
+}
+.fc-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fc-diag-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.15));
+}
+.fc-diag-row:last-child { border-bottom: none; }
+.fc-diag-main { flex: 1; min-width: 0; }
+.fc-diag-name { font-size: 13px; font-weight: 600; }
+.fc-diag-detail { font-size: 12px; color: var(--text-3); word-break: break-all; margin-top: 2px; }
+.fc-logbox {
+  height: 240px;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  box-sizing: border-box;
+}

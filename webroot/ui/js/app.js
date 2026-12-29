@@ -11,6 +11,7 @@ import { mountSaveBar, focusTextInput, installTextInputHandling, installCloseOnE
 import { renderConfigHub, renderGeneral, renderDns, renderInbound, renderSniff, renderNtp, renderTunnels, renderExperimental, policyNames, setEbpfEnabled, setTunListenerEnabled, ebpfRoles } from './pages-config.js';
 import { renderProxies, renderSubs, renderGroups, renderRules, renderRuleProviders, renderSubRules } from './pages-flow.js';
 import { renderCore } from './pages-core.js';
+import { renderFlowCollect, bindFlowCollectSaveGuard } from './page-flow-collect.js';
 import { renderProxyPage, invalidateProxyData, refreshProxyDataSoft, renderConnectionProxyGroupCards, markCoreStarting, closeProxyMenu, closeProxyModal } from './page-proxies.js';
 import { qrSvg } from './qr.js';
 import { REMOTE as IS_REMOTE, getToken, setToken, probeAuth, setUnauthorizedHandler } from './kernelsu.js';
@@ -3564,7 +3565,15 @@ function renderDashboard(el) {
   const bds = h('div', { class: 'bds' },
     running && st.pid ? h('span', { class: 'bd' }, h('span', { class: 'bd-text', text: 'PID ' + st.pid })) : null,
     running && st.pid ? resBadge('cpu', st) : null,
-    running && st.pid ? resBadge('mem', st) : null);
+    running && st.pid ? resBadge('mem', st) : null,
+    h('button', {
+      type: 'button',
+      class: 'bd fc-hero-bd',
+      title: '打开 FlowCollect 流量审计',
+      onclick: () => navTo('page-flow-collect'),
+    },
+      h('span', { class: `fc-dot ${st.fc_running ? 'on' : 'off'}`, 'aria-hidden': 'true' }),
+      h('span', { class: 'bd-text', text: 'FlowCollect' })));
 
 
   // 圆形总开关（液体波）：静止时是实心圆，开启时换成波浪圆并持续慢转。
@@ -5740,6 +5749,17 @@ function renderTools(el) {
     syncSrcEditor();                                          // 配置源码页（全局单例）跟草稿对齐
     if (toolsAnchorOpen) renderKeepScroll(renderAnchorBody);   // 收起时不白扫锚点
   };
+  // FlowCollect 流量审计独立入口卡
+  const fcRunningNow = !!(state.status && state.status.fc_running);
+  const fcEntryCard = h('div', {
+    class: 'card fc-entry-card',
+    onclick: () => navTo('page-flow-collect'),
+  },
+    h('div', { class: 'card-head', style: 'margin-bottom:4px' },
+      h('h3', { text: 'FlowCollect 流量审计' }),
+      badge(fcRunningNow ? '运行中' : '未运行', fcRunningNow ? 'g' : '')),
+    h('div', { class: 'li-sub', text: 'x-flow-collect 自定义头 · 诊断 · 脱敏日志 · 云端配置同步 · 热升级' }));
+  el.append(fcEntryCard);
   // 内核管理展开后直接在本卡内显示完整管理页面，不再跳转子页。
   el.append(coreManagementCard());
   el.append(anchorCard);
@@ -6640,6 +6660,7 @@ function netMatchCard() {
 PAGE_RENDER['page-config'] = renderConfigHub;
 PAGE_RENDER['page-proxies'] = renderProxyPage;
 PAGE_RENDER['page-core'] = renderCore;
+PAGE_RENDER['page-flow-collect'] = renderFlowCollect;
 PAGE_RENDER['page-c-general'] = renderGeneral;
 PAGE_RENDER['page-c-dns'] = renderDns;
 PAGE_RENDER['page-c-inbound'] = renderInbound;
@@ -6853,6 +6874,7 @@ async function boot() {
   if (stampDone === true) return;   // 已触发重载：后续渲染全是无用功，直接停
   mountSaveBar();
   installCloseOnEscape();   // 桌面端按 Esc 关掉最上面那层弹层
+  bindFlowCollectSaveGuard();
   applyTheme();
 
   // 首屏同步：顶栏+底栏与骨架同帧出现，避免内容等待数据时的白屏

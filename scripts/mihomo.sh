@@ -2974,6 +2974,711 @@ fc_start() {
   return 0
 }
 
+# ---- FlowCollect 深度集成辅助函数 ----
+# 从顶层 x-flow-collect: 块读取单个标量字段（不打印、不回显敏感值）
+fc_extract_cfg_field() {
+  _fce_file=$1
+  _fce_key=$2
+  [ -r "$_fce_file" ] || return 0
+  awk -v k="$_fce_key" '
+    BEGIN { inb = 0 }
+    /^x-flow-collect:[[:space:]]*(#.*)?$/ { inb = 1; next }
+    inb && /^[^[:space:]#]/ { inb = 0 }
+    inb {
+      line = $0
+      sub(/\r$/, "", line)
+      if (match(line, "^[[:space:]]+" k ":[[:space:]]*")) {
+        val = substr(line, RSTART + RLENGTH)
+        if (val ~ /^"/) {
+          sub(/^"/, "", val); sub(/".*$/, "", val)
+        } else if (val ~ /^\047/) {
+          sub(/^\047/, "", val); sub(/\047.*$/, "", val)
+        } else {
+          sub(/[[:space:]]+#.*$/, "", val)
+          sub(/[[:space:]]+$/, "", val)
+        }
+        print val
+        exit
+      }
+    }
+  ' "$_fce_file" 2>/dev/null
+}
+
+# 将设备型号等字符串规范化为安全的 device-id（小写 [a-z0-9_-]）
+fc_sanitize_id() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g; s/__*/_/g; s/^[_-]*//; s/[_-]*$//'
+}
+
+# URL 编码（用于 token query 参数，兼容 POSIX awk）
+fc_urlencode() {
+  awk 'BEGIN {
+    for (n = 0; n < 256; n++) ord[sprintf("%c", n)] = n
+    s = ARGV[1]
+    out = ""
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (c ~ /[A-Za-z0-9_.~-]/) out = out c
+      else out = out sprintf("%%%02X", ord[c])
+    }
+    print out
+  }' "$1" 2>/dev/null
+}
+
+# 去除文本中可能出现的 token/secret/Bearer 明文
+fc_redact_text() {
+  sed -E \
+    -e 's/([?&](token|secret|password|key|access_token)=)[^&#[:space:]]*/\1[REDACTED]/g' \
+    -e 's/(Bearer|Basic)[[:space:]]+[^[:space:],"\047;]+/\1 [REDACTED]/g'
+}
+
+# 备份顶层 x-flow-collect: 配置头至 .fc_header.bak（0600，绝不输出内容）
+fc_snapshot_header() {
+  _fcs_src=${1:-$CONFIG}
+  [ -r "$_fcs_src" ] || return 1
+  grep -Eq '^x-flow-collect:[[:space:]]*(#.*)?$' "$_fcs_src" 2>/dev/null || return 1
+  _fcs_bak="$WORKDIR/.fc_header.bak"
+  _fcs_tmp="$_fcs_bak.tmp"
+  awk '
+    BEGIN { inb = 0 }
+    /^x-flow-collect:[[:space:]]*(#.*)?$/ { inb = 1; print; next }
+    inb && /^[^[:space:]#]/ { inb = 0; exit }
+    inb { print }
+  ' "$_fcs_src" > "$_fcs_tmp" 2>/dev/null || { rm -f "$_fcs_tmp"; return 1; }
+  [ -s "$_fcs_tmp" ] || { rm -f "$_fcs_tmp"; return 1; }
+  chmod 600 "$_fcs_tmp" 2>/dev/null
+  mv -f "$_fcs_tmp" "$_fcs_bak" 2>/dev/null || { rm -f "$_fcs_tmp"; return 1; }
+  chmod 600 "$_fcs_bak" 2>/dev/null
+  return 0
+}
+
+# 校验并强制恢复锁定的 device-id（若 x-flow-collect 缺失则尝试从 .fc_header.bak 恢复）
+fc_enforce_lock() {
+  _fcl_locked=$(get_setting fc_lock_device_id "")
+  if [ -z "$_fcl_locked" ]; then
+    echo "OK: 未启用 device-id 锁定"
+    return 0
+  fi
+  _fcl_target=${1:-$CONFIG}
+  if [ ! -f "$_fcl_target" ]; then
+    echo "WARN: 配置文件不存在: $_fcl_target"
+    return 1
+  fi
+  _fcl_tmp="$_fcl_target.fctmp"
+  if grep -Eq '^x-flow-collect:[[:space:]]*(#.*)?$' "$_fcl_target" 2>/dev/null; then
+    _fcl_cur=$(fc_extract_cfg_field "$_fcl_target" device-id)
+    if [ "$_fcl_cur" = "$_fcl_locked" ]; then
+      chmod 600 "$_fcl_target" 2>/dev/null
+      echo "OK: device-id 已匹配 ($_fcl_locked)"
+      return 0
+    fi
+    awk -v dev="$_fcl_locked" '
+      BEGIN { inb = 0; replaced = 0 }
+      /^x-flow-collect:[[:space:]]*(#.*)?$/ { inb = 1; print; next }
+      inb && /^[^[:space:]#]/ {
+        if (!replaced) { print "  device-id: " dev; replaced = 1 }
+        inb = 0
+      }
+      inb && /^[[:space:]]+device-id:[[:space:]]*/ {
+        match($0, /^[[:space:]]+/)
+        print substr($0, 1, RLENGTH) "device-id: " dev
+        replaced = 1
+        next
+      }
+      { print }
+      END {
+        if (inb && !replaced) print "  device-id: " dev
+      }
+    ' "$_fcl_target" > "$_fcl_tmp" 2>/dev/null || { rm -f "$_fcl_tmp"; return 1; }
+    [ -s "$_fcl_tmp" ] || { rm -f "$_fcl_tmp"; return 1; }
+    chmod 600 "$_fcl_tmp" 2>/dev/null
+    mv -f "$_fcl_tmp" "$_fcl_target" 2>/dev/null || { rm -f "$_fcl_tmp"; return 1; }
+    echo "OK: 已强制恢复锁定 device-id ($_fcl_locked)"
+    return 0
+  fi
+
+  _fcl_bak="$WORKDIR/.fc_header.bak"
+  if [ -r "$_fcl_bak" ] && grep -Eq '^x-flow-collect:[[:space:]]*(#.*)?$' "$_fcl_bak" 2>/dev/null; then
+    {
+      cat "$_fcl_target"
+      printf '\n'
+      awk -v dev="$_fcl_locked" '
+        BEGIN { replaced = 0 }
+        /^[[:space:]]+device-id:[[:space:]]*/ {
+          match($0, /^[[:space:]]+/)
+          print substr($0, 1, RLENGTH) "device-id: " dev
+          replaced = 1
+          next
+        }
+        { print }
+        END {
+          if (!replaced) print "  device-id: " dev
+        }
+      ' "$_fcl_bak"
+    } > "$_fcl_tmp" 2>/dev/null || { rm -f "$_fcl_tmp"; return 1; }
+    [ -s "$_fcl_tmp" ] || { rm -f "$_fcl_tmp"; return 1; }
+    chmod 600 "$_fcl_tmp" 2>/dev/null
+    mv -f "$_fcl_tmp" "$_fcl_target" 2>/dev/null || { rm -f "$_fcl_tmp"; return 1; }
+    echo "OK: 已从备份恢复 x-flow-collect 并锁定 device-id ($_fcl_locked)"
+    return 0
+  fi
+
+  echo "WARN: 配置缺少 x-flow-collect 且无本地备份头"
+  return 1
+}
+
+# 统计存活的 FlowCollect 实例数量
+fc_instance_count() {
+  _fcic=0
+  for _fcip in /proc/[0-9]*; do
+    _fcin=${_fcip#/proc/}
+    fc_pid_is_ours "$_fcin" && pid_is_live "$_fcin" && _fcic=$((_fcic + 1))
+  done
+  echo "$_fcic"
+}
+
+# 从 flow_collect.log 提炼 WS 连接状态与最近一次上报摘要（已脱敏）
+fc_parse_log_summary() {
+  _fpl_ws="unknown"
+  _fpl_rtime=""
+  _fpl_rnode=""
+  _fpl_err=""
+  if [ -r "$FC_LOGFILE" ]; then
+    _fpl_out=$(tail -n 200 "$FC_LOGFILE" 2>/dev/null | awk '
+      /\[WebSocket\].*(连接成功|已连接)/ { ws = "connected" }
+      /\[WebSocket\].*(连接失败|断开|错误|error|failed|refused)/ { ws = "error"; err = $0 }
+      /\[已上报 WS\]/ {
+        ws = "connected"
+        line = $0
+        if (match(line, /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) rtime = substr(line, RSTART, RLENGTH)
+        if (match(line, /节点:[[:space:]]*[^|↑]+/)) {
+          rnode = substr(line, RSTART, RLENGTH)
+          sub(/^节点:[[:space:]]*/, "", rnode)
+          sub(/[[:space:]]+$/, "", rnode)
+        }
+      }
+      END {
+        if (ws == "") ws = "unknown"
+        print ws
+        print rtime
+        print rnode
+        print err
+      }
+    ')
+    _fpl_nl='
+'
+    _fpl_ws=${_fpl_out%%"$_fpl_nl"*}
+    _fpl_rest=${_fpl_out#*"$_fpl_nl"}
+    _fpl_rtime=${_fpl_rest%%"$_fpl_nl"*}
+    _fpl_rest=${_fpl_rest#*"$_fpl_nl"}
+    _fpl_rnode=${_fpl_rest%%"$_fpl_nl"*}
+    _fpl_err=${_fpl_rest#*"$_fpl_nl"}
+    if [ -n "$_fpl_err" ]; then
+      _fpl_err=$(printf '%s' "$_fpl_err" | fc_redact_text | head -c 240)
+    fi
+  fi
+}
+
+# 输出 FlowCollect 状态与配置摘要 JSON（绝不包含 remote-token！）
+fc_info_json() {
+  if fc_running; then
+    _fci_run=1
+    _fci_pid=$(cat "$FC_PIDFILE" 2>/dev/null)
+    _fci_gid=$(awk '/^Gid:/{print $2; exit}' "/proc/$_fci_pid/status" 2>/dev/null)
+    _fci_memk=$(awk '/^VmRSS:/{print $2; exit}' "/proc/$_fci_pid/status" 2>/dev/null)
+    case "$_fci_memk" in ''|*[!0-9]*) _fci_memk=0 ;; esac
+    if proc_uptime "$_fci_pid"; then _fci_up=$_pu_etime; else _fci_up=""; fi
+  else
+    _fci_run=0; _fci_pid=""; _fci_gid=""; _fci_memk=0; _fci_up=""
+  fi
+  _fci_cnt=$(fc_instance_count)
+  if [ -x "$FC_BIN" ]; then
+    _fci_bex=1
+    _fci_bsz=$(wc -c < "$FC_BIN" 2>/dev/null | tr -d ' ')
+    case "$_fci_bsz" in ''|*[!0-9]*) _fci_bsz=0 ;; esac
+    _fci_bmtime=$(stat -c '%Y' "$FC_BIN" 2>/dev/null)
+    case "$_fci_bmtime" in ''|*[!0-9]*) _fci_bmtime=0 ;; esac
+  else
+    _fci_bex=0; _fci_bsz=0; _fci_bmtime=0
+  fi
+  _fci_bver=""
+  [ -r "$BINDIR/.fc_version" ] && IFS= read -r _fci_bver < "$BINDIR/.fc_version" 2>/dev/null
+
+  _fci_model=""
+  if command -v getprop >/dev/null 2>&1; then
+    _fci_model=$(fc_sanitize_id "$(getprop ro.product.model 2>/dev/null)")
+  fi
+  _fci_lock=$(get_setting fc_lock_device_id "")
+  _fci_wd=$(get_setting fc_watchdog true)
+  _fci_dash=$(get_setting fc_dashboard_url "")
+
+  if grep -Eq '^x-flow-collect:[[:space:]]*(#.*)?$' "$CONFIG" 2>/dev/null; then
+    _fci_cfg=1
+    _fci_srv=$(fc_extract_cfg_field "$CONFIG" remote-server)
+    _fci_dev=$(fc_extract_cfg_field "$CONFIG" device-id)
+    _fci_tok=$(fc_extract_cfg_field "$CONFIG" remote-token)
+    if [ -n "$_fci_tok" ]; then _fci_htok=1; else _fci_htok=0; fi
+    _fci_tok=""
+  else
+    _fci_cfg=0; _fci_srv=""; _fci_dev=""; _fci_htok=0
+  fi
+  if [ -r "$WORKDIR/.fc_header.bak" ]; then _fci_hbak=1; else _fci_hbak=0; fi
+
+  fc_parse_log_summary
+
+  printf '%s\n' "{"
+  printf '%s\n' "\"running\": $_fci_run,"
+  jv "$_fci_pid"; printf '%s\n' "\"pid\": \"$J\","
+  jv "$_fci_gid"; printf '%s\n' "\"gid\": \"$J\","
+  printf '%s\n' "\"mem_kib\": $_fci_memk,"
+  jv "$_fci_up"; printf '%s\n' "\"uptime\": \"$J\","
+  printf '%s\n' "\"instance_count\": $_fci_cnt,"
+  printf '%s\n' "\"bin_exists\": $_fci_bex,"
+  jv "$FC_BIN"; printf '%s\n' "\"bin_path\": \"$J\","
+  printf '%s\n' "\"bin_size\": $_fci_bsz,"
+  printf '%s\n' "\"bin_mtime\": $_fci_bmtime,"
+  jv "$_fci_bver"; printf '%s\n' "\"bin_ver\": \"$J\","
+  jv "$_fci_model"; printf '%s\n' "\"device_model\": \"$J\","
+  jv "$_fci_lock"; printf '%s\n' "\"locked_device_id\": \"$J\","
+  jv "$_fci_wd"; printf '%s\n' "\"watchdog\": \"$J\","
+  jv "$_fci_dash"; printf '%s\n' "\"dashboard_url\": \"$J\","
+  printf '%s\n' "\"config_present\": $_fci_cfg,"
+  printf '%s\n' "\"has_header_backup\": $_fci_hbak,"
+  jv "$_fci_srv"; printf '%s\n' "\"remote_server\": \"$J\","
+  jv "$_fci_dev"; printf '%s\n' "\"device_id\": \"$J\","
+  printf '%s\n' "\"has_token\": $_fci_htok,"
+  jv "$_fpl_ws"; printf '%s\n' "\"ws_state\": \"$J\","
+  jv "$_fpl_rtime"; printf '%s\n' "\"last_report_time\": \"$J\","
+  jv "$_fpl_rnode"; printf '%s\n' "\"last_report_node\": \"$J\","
+  jv "$_fpl_err"; printf '%s\n' "\"last_error\": \"$J\""
+  printf '%s\n' "}"
+}
+
+# 以与 Sidecar 相同的 0:3005 上下文探测 URL 的 /health 端点
+fc_http_probe_health() {
+  _fhp_url="${1%/}/health"
+  _fhp_pre=""
+  if have_busybox && applet_has "$BUSYBOX" setuidgid; then
+    _fhp_pre="$BUSYBOX setuidgid ${TP_CORE_UG:-0:3005}"
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    $_fhp_pre curl -sS -o /dev/null --max-time 5 -w "%{http_code} %{time_total}" "$_fhp_url" 2>/dev/null
+    return $?
+  fi
+  detect_http || return 127
+  case "$HTTP_CLIENT" in
+    busybox) $_fhp_pre "$BUSYBOX" wget -q -T 5 -O /dev/null "$_fhp_url" 2>/dev/null && echo "200 ?" ;;
+    toybox)  $_fhp_pre toybox wget -q -T 5 -O /dev/null "$_fhp_url" 2>/dev/null && echo "200 ?" ;;
+    wget)    $_fhp_pre wget -q --timeout=5 -O /dev/null "$_fhp_url" 2>/dev/null && echo "200 ?" ;;
+    *) return 127 ;;
+  esac
+}
+
+# 输出端到端诊断 JSON（5 项检查）
+fc_diag_json() {
+  # 1. 配置完整性
+  _d1_ok=0; _d1_msg=""
+  if ! grep -Eq '^x-flow-collect:[[:space:]]*(#.*)?$' "$CONFIG" 2>/dev/null; then
+    _d1_msg="config.yaml 缺少顶层 x-flow-collect 配置块"
+  else
+    _d_srv=$(fc_extract_cfg_field "$CONFIG" remote-server)
+    _d_tok=$(fc_extract_cfg_field "$CONFIG" remote-token)
+    _d_dev=$(fc_extract_cfg_field "$CONFIG" device-id)
+    _d_miss=""
+    [ -z "$_d_srv" ] && _d_miss="$_d_miss remote-server"
+    [ -z "$_d_tok" ] && _d_miss="$_d_miss remote-token"
+    [ -z "$_d_dev" ] && _d_miss="$_d_miss device-id"
+    _d_tok=""
+    if [ -n "$_d_miss" ]; then
+      _d1_msg="缺少必填字段:$_d_miss"
+    else
+      _d1_ok=1
+      _d1_msg="device-id=$_d_dev, server=$_d_srv, token=已配置"
+    fi
+  fi
+
+  # 2. 进程与权限
+  _d2_ok=0; _d2_msg=""
+  _d_cnt=$(fc_instance_count)
+  if [ ! -x "$FC_BIN" ]; then
+    _d2_msg="客户端二进制不存在或不可执行: $FC_BIN"
+  elif ! fc_running; then
+    _d2_msg="Sidecar 未运行（存活实例=$_d_cnt）"
+  else
+    _d_pid=$(cat "$FC_PIDFILE" 2>/dev/null)
+    _d_gid=$(awk '/^Gid:/{print $2; exit}' "/proc/$_d_pid/status" 2>/dev/null)
+    if [ "$_d_cnt" -ne 1 ]; then
+      _d2_msg="存在多个实例 (count=$_d_cnt, pid=$_d_pid)"
+    elif [ "$_d_gid" = "3005" ]; then
+      _d2_ok=1
+      _d2_msg="单实例运行中 (pid=$_d_pid, gid=3005)"
+    else
+      _d2_msg="运行中但 GID=$_d_gid（预期 3005，可能影响 TProxy 旁路）"
+    fi
+  fi
+
+  # 3. 本地 Mihomo API
+  _d3_ok=0; _d3_msg=""
+  _d_ctl=$(awk '
+    /^external-controller:[[:space:]]*/ {
+      v = $0; sub(/^external-controller:[[:space:]]*/, "", v)
+      sub(/[[:space:]]+#.*$/, "", v); gsub(/["\047\r]/, "", v)
+      print v; exit
+    }
+  ' "$CONFIG" 2>/dev/null)
+  if [ -z "$_d_ctl" ]; then
+    _d3_msg="config.yaml 未配置 external-controller"
+  else
+    _d_host=${_d_ctl%:*}; _d_port=${_d_ctl##*:}
+    if [ -z "$_d_host" ] || [ "$_d_host" = "0.0.0.0" ] || [ "$_d_host" = "::" ] || [ "$_d_host" = "[::]" ]; then
+      _d_host="127.0.0.1"
+    fi
+    _d_api="http://${_d_host}:${_d_port}/version"
+    _d_resp=""
+    if command -v curl >/dev/null 2>&1; then
+      _d_resp=$(curl -sS --max-time 3 -w "\n%{http_code}" "$_d_api" 2>/dev/null)
+      _d_code=$(printf '%s\n' "$_d_resp" | tail -n 1)
+      if [ "$_d_code" = "200" ] || [ "$_d_code" = "401" ]; then
+        _d3_ok=1
+        _d3_msg="可达 ($_d_api, HTTP $_d_code)"
+      else
+        _d3_msg="不可达 ($_d_api, HTTP ${_d_code:-ERR})"
+      fi
+    elif detect_http; then
+      if _http_do_get "$HTTP_CLIENT" "$_d_api" "Accept: application/json" 3 >/dev/null 2>&1; then
+        _d3_ok=1; _d3_msg="可达 ($_d_api)"
+      else
+        _d3_msg="不可达 ($_d_api)"
+      fi
+    else
+      _d3_msg="无可用 HTTP 探测工具"
+    fi
+  fi
+
+  # 4. 远端 /health（GID 3005）
+  _d4_ok=0; _d4_msg=""
+  _d_srv4=$(fc_extract_cfg_field "$CONFIG" remote-server)
+  if [ -z "$_d_srv4" ]; then
+    _d4_msg="未配置 remote-server"
+  else
+    _d_hp=$(fc_http_probe_health "$_d_srv4")
+    _d_hcode=${_d_hp%% *}
+    _d_htime=${_d_hp#* }
+    if [ "$_d_hcode" = "200" ]; then
+      _d4_ok=1
+      _d4_msg="可达 (HTTP 200, ${_d_htime}s)"
+    else
+      _d4_msg="探测失败 (HTTP ${_d_hcode:-ERR})"
+    fi
+  fi
+
+  # 5. 近期 WS 上报状态
+  fc_parse_log_summary
+  _d5_ok=0; _d5_msg=""
+  if [ "$_fpl_ws" = "connected" ]; then
+    _d5_ok=1
+    if [ -n "$_fpl_rtime" ]; then
+      _d5_msg="已连接 · 最近上报 $_fpl_rtime (${_fpl_rnode:-未知节点})"
+    else
+      _d5_msg="WebSocket 已连接，等待首次流量上报"
+    fi
+  elif [ "$_fpl_ws" = "error" ]; then
+    _d5_msg="异常: ${_fpl_err:-连接失败}"
+  else
+    _d5_msg="暂无足够日志判断（可等待几秒后重试）"
+  fi
+
+  printf '%s\n' '{"checks":['
+  jv "$_d1_msg"; printf '%s\n' "{\"name\":\"x-flow-collect 配置完整性\",\"ok\":$_d1_ok,\"detail\":\"$J\"},"
+  jv "$_d2_msg"; printf '%s\n' "{\"name\":\"Sidecar 进程与权限\",\"ok\":$_d2_ok,\"detail\":\"$J\"},"
+  jv "$_d3_msg"; printf '%s\n' "{\"name\":\"本地 Mihomo API 可达性\",\"ok\":$_d3_ok,\"detail\":\"$J\"},"
+  jv "$_d4_msg"; printf '%s\n' "{\"name\":\"远端 /health 连通性 (GID 3005)\",\"ok\":$_d4_ok,\"detail\":\"$J\"},"
+  jv "$_d5_msg"; printf '%s\n' "{\"name\":\"近期 WebSocket 上报状态\",\"ok\":$_d5_ok,\"detail\":\"$J\"}"
+  printf '%s\n' ']}'
+}
+
+# 一键拉取云端设备专属配置 /templates/devices/<device-id>.yaml（校验通过后原子覆盖）
+fc_pull_config() {
+  _fpc_srv=$(fc_extract_cfg_field "$CONFIG" remote-server)
+  _fpc_tok=$(fc_extract_cfg_field "$CONFIG" remote-token)
+  _fpc_dev=${1:-$(fc_extract_cfg_field "$CONFIG" device-id)}
+  [ -z "$_fpc_dev" ] && _fpc_dev=$(get_setting fc_lock_device_id "")
+
+  case "$_fpc_srv" in
+    http://*|https://*) : ;;
+    *) echo "ERR: remote-server 未配置或协议非法"; return 1 ;;
+  esac
+  if [ -z "$_fpc_tok" ]; then
+    echo "ERR: remote-token 为空，无法拉取配置"
+    return 1
+  fi
+  case "$_fpc_dev" in
+    ''|*[!A-Za-z0-9._-]*) echo "ERR: device-id 非法 ($_fpc_dev)"; return 1 ;;
+  esac
+
+  mkdir -p "$RUNDIR" "$WORKDIR/backup" 2>/dev/null
+  _fpc_tmp="$RUNDIR/fc_pull.yaml.tmp"
+  rm -f "$_fpc_tmp"
+  _fpc_enctok=$(fc_urlencode "$_fpc_tok")
+  _fpc_url="${_fpc_srv%/}/templates/devices/${_fpc_dev}.yaml?token=${_fpc_enctok}"
+  _fpc_err=""
+
+  if command -v curl >/dev/null 2>&1; then
+    _fpc_err=$(printf 'url = "%s"\n' "$_fpc_url" | curl -fsSL --max-time 20 -o "$_fpc_tmp" -K - 2>&1)
+    _fpc_rc=$?
+  elif detect_http; then
+    case "$HTTP_CLIENT" in
+      busybox) _fpc_err=$("$BUSYBOX" wget -q -T 20 -O "$_fpc_tmp" "$_fpc_url" 2>&1); _fpc_rc=$? ;;
+      toybox)  _fpc_err=$(toybox wget -q -T 20 -O "$_fpc_tmp" "$_fpc_url" 2>&1); _fpc_rc=$? ;;
+      wget)    _fpc_err=$(wget -q --timeout=20 -O "$_fpc_tmp" "$_fpc_url" 2>&1); _fpc_rc=$? ;;
+      *) _fpc_rc=127; _fpc_err="无可用 HTTP 客户端" ;;
+    esac
+  else
+    _fpc_rc=127; _fpc_err="无可用 HTTP 客户端"
+  fi
+  _fpc_tok=""; _fpc_enctok=""; _fpc_url=""
+
+  if [ "$_fpc_rc" -ne 0 ] || [ ! -s "$_fpc_tmp" ]; then
+    rm -f "$_fpc_tmp"
+    _fpc_err=$(printf '%s' "$_fpc_err" | fc_redact_text | tr '\n' ' ')
+    echo "ERR: 拉取 devices/${_fpc_dev}.yaml 失败: ${_fpc_err:-HTTP 错误}"
+    return 1
+  fi
+  if ! grep -Eq '^(proxies|proxy-groups|proxy-providers|rules):' "$_fpc_tmp" 2>/dev/null; then
+    rm -f "$_fpc_tmp"
+    echo "ERR: 下载内容不是有效的 Clash YAML 配置"
+    return 1
+  fi
+  if [ -n "$(get_setting fc_lock_device_id "")" ]; then
+    fc_enforce_lock "$_fpc_tmp" >/dev/null 2>&1 || true
+  fi
+  _fpc_core=$(core_path)
+  if [ -x "$_fpc_core" ]; then
+    _fpc_vout=$("$_fpc_core" -t -d "$WORKDIR" -f "$_fpc_tmp" 2>&1)
+    if [ $? -ne 0 ]; then
+      rm -f "$_fpc_tmp"
+      echo "ERR: Mihomo 配置校验未通过: $(printf '%s' "$_fpc_vout" | fc_redact_text | tail -n 3 | tr '\n' ' ')"
+      return 1
+    fi
+  fi
+
+  _fpc_ts=$(date '+%Y%m%d-%H%M%S' 2>/dev/null || echo "bak")
+  [ -f "$CONFIG" ] && cp "$CONFIG" "$WORKDIR/backup/fc-sync-${_fpc_ts}.yaml" 2>/dev/null
+  chmod 600 "$_fpc_tmp" 2>/dev/null
+  mv -f "$_fpc_tmp" "$CONFIG" || { rm -f "$_fpc_tmp"; echo "ERR: 写入 config.yaml 失败"; return 1; }
+  chmod 600 "$CONFIG" 2>/dev/null
+  rm -f "$RUNDIR/boot_data.json" "$RUNDIR/live/status.json" "$RUNDIR/live/status.at" 2>/dev/null
+
+  if running; then
+    restart_core >/dev/null 2>&1
+  else
+    fc_stop >/dev/null 2>&1
+  fi
+  echo "OK: 已同步 devices/${_fpc_dev}.yaml 并生效"
+  return 0
+}
+
+# 触发 FlowCollect 服务端 POST /api/trigger-update
+fc_trigger_update() {
+  _ftu_srv=$(fc_extract_cfg_field "$CONFIG" remote-server)
+  _ftu_tok=$(fc_extract_cfg_field "$CONFIG" remote-token)
+  case "$_ftu_srv" in
+    http://*|https://*) : ;;
+    *) echo "ERR: remote-server 未配置或协议非法"; return 1 ;;
+  esac
+  if [ -z "$_ftu_tok" ]; then
+    echo "ERR: remote-token 为空，无法调用服务端接口"
+    return 1
+  fi
+  _ftu_url="${_ftu_srv%/}/api/trigger-update"
+  if command -v curl >/dev/null 2>&1; then
+    _ftu_out=$(printf 'header = "Authorization: Bearer %s"\nurl = "%s"\n' "$_ftu_tok" "$_ftu_url" | \
+      curl -fsS --max-time 15 -X POST -H "Content-Type: application/json" -d '{}' -K - 2>&1)
+    _ftu_rc=$?
+  elif detect_http; then
+    case "$HTTP_CLIENT" in
+      busybox) _ftu_out=$("$BUSYBOX" wget -q -T 15 --header="Authorization: Bearer $_ftu_tok" --header="Content-Type: application/json" --post-data='{}' -O - "$_ftu_url" 2>&1); _ftu_rc=$? ;;
+      wget)    _ftu_out=$(wget -q --timeout=15 --header="Authorization: Bearer $_ftu_tok" --header="Content-Type: application/json" --post-data='{}' -O - "$_ftu_url" 2>&1); _ftu_rc=$? ;;
+      *) _ftu_rc=127; _ftu_out="当前 HTTP 客户端不支持 POST 请求" ;;
+    esac
+  else
+    _ftu_rc=127; _ftu_out="无可用 HTTP 客户端"
+  fi
+  _ftu_tok=""
+  if [ "$_ftu_rc" -ne 0 ]; then
+    echo "ERR: 触发云端更新失败: $(printf '%s' "$_ftu_out" | fc_redact_text | tr '\n' ' ')"
+    return 1
+  fi
+  echo "OK: 已触发云端节点与规则集更新"
+  return 0
+}
+
+# 在线检查/热更新 FlowCollect Sidecar 客户端二进制
+fc_update_client() {
+  _fcu_mode=${1:-check}
+  _fcu_repo="${FLOW_COLLECT_REPO:-0xav10086/FlowCollect}"
+  _fcu_abi=""
+  command -v getprop >/dev/null 2>&1 && _fcu_abi=$(getprop ro.product.cpu.abi 2>/dev/null)
+  [ -z "$_fcu_abi" ] && _fcu_abi=$(uname -m 2>/dev/null)
+  case "$_fcu_abi" in
+    arm64-v8a|aarch64) _fcu_asset="flow_collect_client_android_arm64" ;;
+    x86_64|amd64)      _fcu_asset="flow_collect_client_linux_amd64" ;;
+    *) echo "ERR: 不支持的设备架构: $_fcu_abi"; return 1 ;;
+  esac
+
+  _fcu_api="https://api.github.com/repos/${_fcu_repo}/releases/latest"
+  _fcu_json="$RUNDIR/fc_release.$$.json"
+  mkdir -p "$RUNDIR" "$BINDIR" 2>/dev/null
+  rm -f "$_fcu_json"
+  fetch "$_fcu_api" "$_fcu_json" >/dev/null 2>&1
+  if [ ! -s "$_fcu_json" ]; then
+    rm -f "$_fcu_json"
+    echo "ERR: 获取 FlowCollect 最新 Release 信息失败"
+    return 1
+  fi
+  _fcu_tag=$(tr -d '\r\n' < "$_fcu_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  _fcu_pair=$(tr -d '\r\n' < "$_fcu_json" | awk -v target="$_fcu_asset" '
+    {
+      s = $0
+      gsub(/\},[[:space:]]*\{/, "\n", s)
+      n = split(s, objs, "\n")
+      for (k = 1; k <= n; k++) {
+        o = objs[k]
+        if (index(o, "\"name\": \"" target "\"") == 0 && index(o, "\"name\":\"" target "\"") == 0) continue
+        url = o
+        if (sub(/.*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", url)) {
+          sub(/".*/, "", url)
+          sz = o
+          if (sub(/.*"size"[[:space:]]*:[[:space:]]*/, "", sz)) sub(/[^0-9].*/, "", sz)
+          else sz = 0
+          print url " " (sz + 0)
+          exit
+        }
+      }
+    }
+  ')
+  rm -f "$_fcu_json"
+  _fcu_url=${_fcu_pair%% *}
+  _fcu_rsz=${_fcu_pair##* }
+  case "$_fcu_rsz" in ''|*[!0-9]*) _fcu_rsz=0 ;; esac
+  if [ -z "$_fcu_tag" ] || [ -z "$_fcu_url" ]; then
+    echo "ERR: 最新 Release 中未找到资产 $_fcu_asset"
+    return 1
+  fi
+
+  _fcu_curtag=""
+  [ -r "$BINDIR/.fc_version" ] && IFS= read -r _fcu_curtag < "$BINDIR/.fc_version" 2>/dev/null
+  _fcu_lsz=0
+  [ -f "$FC_BIN" ] && _fcu_lsz=$(wc -c < "$FC_BIN" 2>/dev/null | tr -d ' ')
+  case "$_fcu_lsz" in ''|*[!0-9]*) _fcu_lsz=0 ;; esac
+
+  if [ "$_fcu_mode" = "check" ]; then
+    printf '%s\n' "{"
+    jv "$_fcu_tag"; printf '%s\n' "\"tag\": \"$J\","
+    jv "$_fcu_asset"; printf '%s\n' "\"asset\": \"$J\","
+    printf '%s\n' "\"remote_size\": $_fcu_rsz,"
+    jv "$_fcu_curtag"; printf '%s\n' "\"installed_tag\": \"$J\","
+    printf '%s\n' "\"local_size\": $_fcu_lsz"
+    printf '%s\n' "}"
+    return 0
+  fi
+
+  _fcu_new="$FC_BIN.new"
+  rm -f "$_fcu_new"
+  _fcu_entries=$(mirror_candidates 2>/dev/null)
+  case "$_fcu_entries" in
+    *"直连GitHub"*) : ;;
+    *) _fcu_entries="$_fcu_entries
+直连GitHub -" ;;
+  esac
+  _fcu_dl_ok=0
+  _fcu_ifs=$IFS; IFS='
+'
+  for _fcu_ent in $_fcu_entries; do
+    [ -n "$_fcu_ent" ] || continue
+    _fcu_pre=$(cand_prefix "$_fcu_ent" 2>/dev/null) || continue
+    _fcu_full="${_fcu_pre}${_fcu_url}"
+    rm -f "$_fcu_new"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --max-time 60 -o "$_fcu_new" "$_fcu_full" >/dev/null 2>&1
+    elif detect_http; then
+      case "$HTTP_CLIENT" in
+        busybox) "$BUSYBOX" wget -q -T 60 -O "$_fcu_new" "$_fcu_full" >/dev/null 2>&1 ;;
+        toybox)  toybox wget -q -T 60 -O "$_fcu_new" "$_fcu_full" >/dev/null 2>&1 ;;
+        wget)    wget -q --timeout=60 -O "$_fcu_new" "$_fcu_full" >/dev/null 2>&1 ;;
+        *) false ;;
+      esac
+    else
+      false
+    fi
+    _fcu_nsz=0
+    [ -f "$_fcu_new" ] && _fcu_nsz=$(wc -c < "$_fcu_new" 2>/dev/null | tr -d ' ')
+    case "$_fcu_nsz" in ''|*[!0-9]*) _fcu_nsz=0 ;; esac
+    if [ "$_fcu_nsz" -gt 102400 ] && [ "$(bytes_hex "$_fcu_new" 4)" = "7f454c46" ]; then
+      _fcu_dl_ok=1
+      break
+    fi
+  done
+  IFS=$_fcu_ifs
+  if [ "$_fcu_dl_ok" != "1" ]; then
+    rm -f "$_fcu_new"
+    echo "ERR: 下载或校验 ELF 失败（$_fcu_asset）"
+    return 1
+  fi
+  chown 0:3005 "$_fcu_new" 2>/dev/null || true
+  chmod 755 "$_fcu_new" 2>/dev/null || true
+  if ! mv -f "$_fcu_new" "$FC_BIN" 2>/dev/null; then
+    rm -f "$FC_BIN" 2>/dev/null
+    mv -f "$_fcu_new" "$FC_BIN" 2>/dev/null || { rm -f "$_fcu_new"; echo "ERR: 替换二进制失败"; return 1; }
+  fi
+  printf '%s\n' "$_fcu_tag" > "$BINDIR/.fc_version"
+  if running; then
+    fc_start
+    _fcu_w=0
+    while [ "$_fcu_w" -lt 10 ] && ! fc_running; do
+      nap 0.05; _fcu_w=$((_fcu_w + 1))
+    done
+  fi
+  echo "OK: 已更新 FlowCollect 客户端至 $_fcu_tag"
+  return 0
+}
+
+# 白名单写入 FlowCollect 相关偏好设置
+fc_set_pref() {
+  _fcp_k=$1
+  _fcp_v=$2
+  case "$_fcp_k" in
+    fc_lock_device_id)
+      case "$_fcp_v" in
+        '') set_setting fc_lock_device_id "" ; echo "OK: 已清除 device-id 锁定" ;;
+        *[!A-Za-z0-9._-]*) echo "ERR: device-id 仅允许字母、数字、点、下划线和连字符"; return 1 ;;
+        *)
+          set_setting fc_lock_device_id "$_fcp_v"
+          fc_snapshot_header "$CONFIG" >/dev/null 2>&1 || true
+          echo "OK: 已锁定本机 device-id=$_fcp_v"
+          ;;
+      esac
+      ;;
+    fc_watchdog)
+      case "$_fcp_v" in
+        true|1|on) set_setting fc_watchdog true; echo "OK: 进程守护自愈已开启" ;;
+        false|0|off) set_setting fc_watchdog false; echo "OK: 进程守护自愈已关闭" ;;
+        *) echo "ERR: 非法开关值"; return 1 ;;
+      esac
+      ;;
+    fc_dashboard_url)
+      case "$_fcp_v" in
+        ''|http://*|https://*) set_setting fc_dashboard_url "$_fcp_v"; echo "OK: 已保存仪表盘地址" ;;
+        *) echo "ERR: 仪表盘地址必须以 http:// 或 https:// 开头"; return 1 ;;
+      esac
+      ;;
+    *)
+      echo "ERR: 不支持的配置项: $_fcp_k"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 _start_core_body() {
   core=$(core_path)
   if [ ! -x "$core" ]; then
@@ -10447,6 +11152,9 @@ MH_STATUS_CFG
   printf '%s\n' "\"cpu_pct\": $_rs_cpu,"
   case "$_rs_wait" in ''|*[!0-9]*) _rs_wait=0 ;; esac
   printf '%s\n' "\"cpu_wait_ms\": $_rs_wait,"
+  if fc_running; then _sj_fcr=1; _sj_fcp=$(cat "$FC_PIDFILE" 2>/dev/null); else _sj_fcr=0; _sj_fcp=""; fi
+  printf '%s\n' "\"fc_running\": $_sj_fcr,"
+  jv "$_sj_fcp"; printf '%s\n' "\"fc_pid\": \"$J\","
   printf '%s\n' "\"mem_kib\": $_rs_memk"
   printf '%s\n' "}"
   if [ "${_SJ_FAST:-}" != "1" ]; then sync_state_desc >/dev/null 2>&1; fi
@@ -11116,6 +11824,7 @@ _switch_loop() {
   _sw_ivt=0                    # 系统 IPv6 看门狗节拍：每 IPV6_TICK 秒对账一次
   _sw_webt=0                   # 面板看门狗节拍
   _sw_wmiss=0                  # 面板看门狗连续判死次数（两次才动手）
+  _sw_fcmiss=0                 # FlowCollect Sidecar 看门狗连续判死次数
   sw_log "模块开关监听启动 pid=$$"
   rmdir "$DESC_LOCK" 2>/dev/null
   while :; do
@@ -11245,6 +11954,20 @@ _switch_loop() {
           fi
         else
           _sw_wmiss=0
+        fi
+        if [ "$_run" = "1" ] && [ -x "$FC_BIN" ] && [ "$(get_setting fc_watchdog true)" = "true" ]; then
+          if fc_running; then
+            _sw_fcmiss=0
+          else
+            _sw_fcmiss=$((_sw_fcmiss + 1))
+            if [ "$_sw_fcmiss" -ge 2 ]; then
+              _sw_fcmiss=0
+              fc_start >/dev/null 2>&1
+              fc_running && sw_log "FlowCollect 守护自愈：已重新拉起 (pid $(cat "$FC_PIDFILE" 2>/dev/null))"
+            fi
+          fi
+        else
+          _sw_fcmiss=0
         fi
       fi
     fi
@@ -12155,6 +12878,13 @@ case "$cmd" in
     case "$_fl_n" in ''|*[!0-9]*) _fl_n=100 ;; esac
     tail -n "$_fl_n" "$FC_LOGFILE" 2>/dev/null
     ;;
+  fc-info)          fc_info_json ;;
+  fc-diag)          fc_diag_json ;;
+  fc-pull-config)   fc_pull_config "${1:-}" ;;
+  fc-trigger-update) fc_trigger_update ;;
+  fc-enforce-lock)  fc_enforce_lock "${1:-}" ;;
+  fc-update-client) fc_update_client "${1:-check}" ;;
+  fc-set-pref)      fc_set_pref "$1" "$2" ;;
   # TUN 热点共享：手动对账 / 清残 / 查看状态（正常情况下由启停/热重载/监听循环自动维护）
   tun-hotspot-sync)   tun_hotspot_sync && echo "OK: 已对账 $(tunhs_status_short)" ;;
   tun-hotspot-clean)  tun_hotspot_orphan_clean; echo "OK: 已清残" ;;

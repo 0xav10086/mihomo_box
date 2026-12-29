@@ -50,6 +50,7 @@ const PRECACHE = [
   'js/kernelsu.js',
   'js/log-redaction.js',
   'js/mihomo-api.js',
+  'js/page-flow-collect.js',
   'js/page-proxies.js',
   'js/pages-config.js',
   'js/pages-core.js',
